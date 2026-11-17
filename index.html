@@ -5718,7 +5718,10 @@ function ocRender() {
     });
     for (var ci=0; ci<ce.length; ci++) {
       var clr=ce[ci][0], sizes=ce[ci][1], dot=OC_CMAP[clr]||'#555', szHtml='';
-      var szE = Object.entries(sizes).sort(function(a,b){return b[1]-a[1];});
+      // 사이즈 순서: S → M → L → XL → 2XL… (수량순 X, 섞여 보이는 것 방지). 표에 없는 사이즈는 맨 뒤, 같은 순위끼리는 수량 많은 순
+      var _szOrd = {XXS:0,XS:1,S:2,SMALL:2,M:3,MEDIUM:3,L:4,LARGE:4,XL:5,XXL:6,'2XL':6,XXXL:7,'3XL':7,'4XL':8,F:20,FREE:20,'프리':20,'프리사이즈':20};
+      var _szRank = function(n){ var k=String(n).replace(/\(.*?\)/g,'').replace(/\s+/g,'').toUpperCase(); return _szOrd[k]!==undefined ? _szOrd[k] : 50; };
+      var szE = Object.entries(sizes).sort(function(a,b){ return (_szRank(a[0])-_szRank(b[0])) || (b[1]-a[1]); });
       for (var si2=0; si2<szE.length; si2++) {
         var sz=szE[si2][0], qty=szE[si2][1], hot=qty>=3;
         szHtml += '<div style="display:flex;align-items:center;gap:5px;padding:5px 12px;border-radius:8px;background:var(--bg);border:1px solid '+(hot?'#f59e0b':'var(--border)')+(hot?';background:rgba(245,158,11,.08)':'')+'">'
