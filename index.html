@@ -275,10 +275,13 @@ async function fbLoadAll() {
       products: 'achro_products', history: 'achro_history', vendors: 'achro_vendors', ibHistory: 'achro_ib_history'
     };
     var _set = function(key, val) {
-      if (val !== undefined && val !== null) {
-        if (key === SK) _txCache = val; // 캐시 즉시 반영
-        _idleWrite(function() { localStorage.setItem(key, JSON.stringify(val)); });
-      }
+      if (val === undefined || val === null) return;
+      var field = Object.keys(FB_MERGE).filter(function(f){ return FB_MERGE[f] === key; })[0];
+      if (!field) { _idleWrite(function() { localStorage.setItem(key, JSON.stringify(val)); }); return; }
+      // 불러오는 중에 입력한 내용이 있으면 합친다
+      if (_fbSavePatch[field]) val = _fbMerge3(null, _fbReadLocal(field), val);
+      _fbWriteLocal(field, val); // 바로 써야 이후 입력이 옛 목록 위에 쌓이지 않는다
+      _fbBase[field] = _fbIndex(val);
     };
     var dataDoc = await _db.collection('achro').doc(_fbUser.uid + '_data').get();
     var dd = dataDoc.exists ? dataDoc.data() : {};
@@ -342,6 +345,7 @@ async function fbLoadAll() {
       }
     }
   } catch(e) { console.error('FB load error', e); }
+  finally { _fbLoadDone = true; }
 }
 
 // ── 전체 데이터 Firebase 업로드 (현재 컴퓨터 → 클라우드) ──
@@ -363,7 +367,10 @@ async function fbUploadAll() {
       vendors:   getLS('achro_vendors', []),
       ibHistory: getLS('achro_ib_history', [])
     };
-    for (var name in fields) { await _fbSaveField(name, fields[name]); }
+    for (var name in fields) {
+      if (FB_MERGE[name]) await _fbSyncField(name); // 다른 기기의 기록을 지우지 않도록 합쳐서 저장
+      else await _fbSaveField(name, fields[name]);
+    }
     await _db.collection('achro').doc(_fbUser.uid + '_data').set({ uploadedAt: new Date().toISOString() }, { merge: true });
     // pmData / spData
     if (typeof pmData !== 'undefined' && pmData && pmData.length) {
@@ -389,25 +396,95 @@ async function fbUploadAll() {
 var _fbSaveTimer = null;
 var _fbSavePatch = {};
 var _FB_META_KEYS = { txUpdatedAt: true };
+
+// ── 합쳐서 저장 ──
+// 예전에는 목록을 통째로 덮어써서, 옛 화면이 열린 탭이나 기기가 저장하면 최신 기록이 사라졌다.
+// 기록마다 id 가 있는 목록은 '이 화면에서 실제로 추가·수정·삭제한 것'만 클라우드 목록에 반영한다.
+var FB_MERGE = { txData: 'achro_tx4', payData: 'achro_payment_v1', minusData: 'achro_minus_v1', adjData: 'achro_adj2' };
+var _fbBase = {};            // 필드별로 마지막에 클라우드와 맞춘 상태 {id: 내용}
+var _fbLoadDone = false;
+var _fbSaveChain = Promise.resolve();
+
+function _fbStable(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return '[' + v.map(_fbStable).join(',') + ']';
+  return '{' + Object.keys(v).sort().map(function(k){ return JSON.stringify(k) + ':' + _fbStable(v[k]); }).join(',') + '}';
+}
+function _fbIndex(list) {
+  var out = {};
+  (list || []).forEach(function(x){ out[String(x.id)] = _fbStable(x); });
+  return out;
+}
+// base: 이 화면이 알던 상태, local: 이 기기의 현재 목록, remote: 클라우드 목록. base 가 없으면 둘을 모두 살린다.
+function _fbMerge3(base, local, remote) {
+  if (!Array.isArray(remote)) return local;
+  var mine = {}, seen = {}, out = [];
+  local.forEach(function(x){ mine[String(x.id)] = x; });
+  remote.forEach(function(r){
+    var id = String(r.id);
+    seen[id] = true;
+    if (mine[id]) out.push(base && base[id] === _fbStable(mine[id]) ? r : mine[id]);
+    else if (!(base && base[id])) out.push(r);        // 다른 곳에서 추가한 것
+  });
+  local.forEach(function(x){
+    var id = String(x.id);
+    if (!seen[id] && !(base && base[id] === _fbStable(x))) out.push(x); // 여기서 추가한 것
+  });
+  return out;
+}
+function _fbReadLocal(field) {
+  try { return JSON.parse(localStorage.getItem(FB_MERGE[field]) || '[]'); } catch(e) { return []; }
+}
+function _fbWriteLocal(field, list) {
+  if (field === 'txData') _txCache = list;
+  localStorage.setItem(FB_MERGE[field], JSON.stringify(list));
+}
+async function _fbSyncField(field) {
+  var sent = _fbReadLocal(field);
+  var remote = await _fbLoadField(field);
+  var merged = _fbMerge3(_fbBase[field], sent, remote);
+  await _fbSaveField(field, merged);
+  // 저장하는 동안 새로 입력한 것은 그대로 두고, 다른 곳의 기록을 이 기기에도 반영
+  var current = _fbReadLocal(field);
+  var next = _fbMerge3(_fbIndex(sent), current, merged);
+  var changed = _fbStable(next) !== _fbStable(current);
+  if (changed) _fbWriteLocal(field, next);
+  _fbBase[field] = _fbIndex(merged);
+  if (changed) {
+    try { renderIn(); updateHeader(); } catch(e) {}
+    try { renderVendorLedger(); } catch(e) {}
+  }
+}
+
 function fbSaveData(patch) {
   if (!_fbUser) return;
   Object.assign(_fbSavePatch, patch);
   clearTimeout(_fbSaveTimer);
-  _fbSaveTimer = setTimeout(async function() {
-    var toSave = _fbSavePatch;
-    _fbSavePatch = {};
-    try {
-      var meta = {};
-      var fieldPromises = [];
-      for (var key in toSave) {
-        if (_FB_META_KEYS[key]) { meta[key] = toSave[key]; continue; }
-        fieldPromises.push(_fbSaveField(key, toSave[key]));
+  _fbSaveTimer = setTimeout(function flush() {
+    if (!_fbLoadDone) { _fbSaveTimer = setTimeout(flush, 500); return; }
+    // 저장은 한 번에 하나씩
+    _fbSaveChain = _fbSaveChain.then(async function() {
+      var toSave = _fbSavePatch;
+      _fbSavePatch = {};
+      try {
+        var meta = {};
+        var jobs = [];
+        for (var key in toSave) {
+          if (_FB_META_KEYS[key]) { meta[key] = toSave[key]; continue; }
+          jobs.push(FB_MERGE[key] ? _fbSyncField(key) : _fbSaveField(key, toSave[key]));
+        }
+        await Promise.all(jobs);
+        // 시각 기록은 데이터가 저장된 뒤에 남긴다
+        if (Object.keys(meta).length) {
+          await _db.collection('achro').doc(_fbUser.uid + '_data').set(meta, { merge: true });
+        }
+      } catch(e) {
+        console.error('FB save error', e);
+        _fbSavePatch = Object.assign(toSave, _fbSavePatch); // 다음 저장 때 다시 시도
+        var st = document.getElementById('fb-sync-status');
+        if (st) st.textContent = '⚠ 클라우드 저장 실패';
       }
-      if (Object.keys(meta).length) {
-        await _db.collection('achro').doc(_fbUser.uid + '_data').set(meta, { merge: true });
-      }
-      await Promise.all(fieldPromises);
-    } catch(e) { console.error('FB save error', e); }
+    });
   }, 500);
 }
 function fbSaveTx(d)       { fbSaveData({txData: d, txUpdatedAt: new Date().toISOString()}); }
@@ -1398,6 +1475,12 @@ function loadTx() {
   try { _txCache = JSON.parse(localStorage.getItem(SK)||'[]'); } catch(e) { _txCache = []; }
   return _txCache;
 }
+// 같은 브라우저의 다른 탭에서 저장하면 이 탭의 캐시를 버린다
+window.addEventListener('storage', function(e) {
+  if (e.key !== SK && e.key !== null) return;
+  _txCache = null;
+  try { renderIn(); updateHeader(); } catch(err) {}
+});
 function saveTx(d) {
   _txCache = d;
   localStorage.setItem(SK, JSON.stringify(d));
