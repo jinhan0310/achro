@@ -602,6 +602,17 @@ td { padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 13px
 tr:last-child td { border-bottom: none; }
 .table-wrap table tr:nth-child(even) td { background: var(--surface2); }
 .table-wrap table tr:hover td { background: #dbeafe; }
+
+/* 오늘 입고 목록: 긴 이름은 줄바꿈하고, 좁은 창에서도 수정·삭제 버튼은 오른쪽에 고정 */
+#in-table th, #in-table td { padding-left: 8px; padding-right: 8px; }
+#in-table td:nth-child(3), #in-table td:nth-child(4), #in-table td:nth-child(5) { white-space: normal; word-break: keep-all; overflow-wrap: break-word; }
+#in-table th:nth-child(3), #in-table th:nth-child(4), #in-table th:nth-child(5) { min-width: 150px; }
+#in-table th:last-child, #in-table td:last-child { position: sticky; right: 0; width: 1%; }
+#in-table td:last-child { background: var(--surface); box-shadow: -1px 0 0 var(--border); }
+#in-table th:last-child { background: var(--surface2); }
+#in-table tr:nth-child(even) td:last-child { background: var(--surface2); }
+#in-table tr:hover td:last-child { background: #dbeafe; }
+.in-edit-inp { padding: 4px 6px; border: 1px solid var(--accent); border-radius: 6px; font-family: 'DM Mono', monospace; font-size: 13px; text-align: right; }
 .code-cell { font-family: 'DM Mono', monospace; font-size: 11px; color: var(--text3); }
 .num-cell { font-family: 'DM Mono', monospace; font-weight: 600; }
 
@@ -1047,7 +1058,7 @@ select option { background: #fff; }
     <input type="hidden" id="in-code">
   </div>
   <div class="sec-hd"><div class="sec-title">오늘 입고 목록</div><div style="display:flex;align-items:center;gap:10px;"><input type="text" id="in-vendor-filter" list="in-vendor-list" placeholder="전체 거래처" oninput="renderIn()" style="padding:5px 10px;border:1px solid var(--border2);border-radius:7px;font-size:12px;font-family:inherit;min-width:160px;"><datalist id="in-vendor-list"></datalist><div id="in-summary" style="font-size:12px;color:var(--text3);"></div></div></div>
-  <div class="table-wrap"><div class="table-scroll"><table>
+  <div class="table-wrap"><div class="table-scroll"><table id="in-table">
     <thead><tr><th>입고일시</th><th>상품코드</th><th>상품명</th><th>거래처</th><th>거래처상품명</th><th>컬러</th><th>사이즈</th><th class="r">단가</th><th class="r">수량</th><th class="r">금액</th><th></th></tr></thead>
     <tbody id="in-body"></tbody>
   </table></div>
@@ -1745,6 +1756,10 @@ function renderIn() {
   var sumEl = document.getElementById('in-summary');
   if (!txs.length) { body.innerHTML = ''; empty.style.display = 'block'; sumEl.textContent = ''; return; }
   empty.style.display = 'none';
+  // 수정 중에 다시 그려져도(클라우드 동기화 등) 입력하던 값과 커서를 유지
+  var act = document.activeElement;
+  var focusF = (act && body.contains(act)) ? act.getAttribute('data-f') : null;
+  var caret = focusF ? act.selectionStart : 0;
   var tot = 0; for (var i = 0; i < txs.length; i++) tot += txs[i].amount;
   sumEl.textContent = txs.length + '건  ·  합계 ₩' + fmt(tot);
   var html = '';
@@ -1759,13 +1774,94 @@ function renderIn() {
       + '<td style="color:var(--text2);font-weight:500;">' + (t.vname||'') + '</td>'
       + '<td>' + (t.color ? '<span style="display:inline-block;background:var(--tag-bg);color:var(--accent2);font-size:11px;font-weight:700;padding:3px 9px;border-radius:6px;">'+t.color+'</span>' : '<span style="color:var(--text3);">-</span>') + '</td>'
       + '<td>' + (t.size ? '<span style="display:inline-block;background:var(--tag-bg);color:var(--accent2);font-size:11px;font-weight:700;padding:3px 9px;border-radius:6px;">'+t.size+'</span>' : '<span style="color:var(--text3);">-</span>') + '</td>'
-      + '<td class="r" style="font-family:\'DM Mono\',monospace;color:var(--text3);">₩' + fmt(t.price) + '</td>'
-      + '<td class="r" style="font-family:\'DM Mono\',monospace;font-weight:700;font-size:14px;color:var(--text);">×' + t.qty + '</td>'
-      + '<td class="r" style="font-family:\'DM Mono\',monospace;font-weight:700;font-size:15px;color:var(--green);">₩' + fmt(t.amount) + '</td>'
-      + '<td>' + delBtn(t.id, 'in') + '</td>'
+      + inEditableCells(t)
       + '</tr>';
   }
   body.innerHTML = html;
+  if (focusF) {
+    var inp = body.querySelector('[data-f="' + focusF + '"]');
+    if (inp) { inp.focus(); inp.setSelectionRange(caret, caret); }
+  }
+}
+
+// ── 입고 기록의 수량·단가 수정 ──
+var _inEdit = null; // 수정 중인 행 {id, price, qty} (입력창의 글자 그대로)
+
+// 단가 · 수량 · 금액 · 버튼 칸
+function inEditableCells(t) {
+  var mono = 'font-family:\'DM Mono\',monospace;';
+  var editing = _inEdit && _inEdit.id === String(t.id);
+  var amount = editing ? inEditAmount() : '₩' + fmt(t.amount);
+  var price = '₩' + fmt(t.price), qty = '×' + t.qty;
+  var btns = '<button class="btn btn-ghost btn-sm" data-id="' + t.id + '" onclick="inEditStart(this)">수정</button> ' + delBtn(t.id, 'in');
+  if (editing) {
+    var inp = function(f, w) {
+      return '<input type="text" class="in-edit-inp" data-f="' + f + '" inputmode="numeric" autocomplete="off" style="width:' + w + 'px;" value="' + String(_inEdit[f]).replace(/"/g,'&quot;') + '" oninput="inEditInput(this)" onkeydown="inEditKey(event)">';
+    };
+    price = inp('price', 80);
+    qty = inp('qty', 52);
+    btns = '<button class="btn btn-dark btn-sm" onclick="inEditSave()">저장</button> <button class="btn btn-ghost btn-sm" onclick="inEditCancel()">취소</button>';
+  }
+  return '<td class="r" style="' + mono + 'color:var(--text3);">' + price + '</td>'
+    + '<td class="r" style="' + mono + 'font-weight:700;font-size:14px;color:var(--text);">' + qty + '</td>'
+    + '<td class="r"' + (editing ? ' id="in-edit-amt"' : '') + ' style="' + mono + 'font-weight:700;font-size:15px;color:var(--green);">' + amount + '</td>'
+    + '<td>' + btns + '</td>';
+}
+// 올바른 값이면 숫자, 아니면 0
+function inEditNum(s) {
+  s = String(s).replace(/[,\s]/g, '');
+  return /^\d+$/.test(s) ? parseInt(s, 10) : 0;
+}
+function inEditAmount() {
+  var p = inEditNum(_inEdit.price), q = inEditNum(_inEdit.qty);
+  return (p && q) ? '₩' + fmt(p * q) : '-';
+}
+function inEditStart(btn) {
+  var id = btn.getAttribute('data-id');
+  var t = loadTx().find(function(x){ return String(x.id) === id; });
+  if (!t) { renderIn(); return; }
+  _inEdit = { id: id, price: fmt(t.price), qty: String(t.qty) };
+  renderIn();
+  var inp = document.querySelector('#in-body [data-f="qty"]');
+  if (inp) { inp.focus(); inp.select(); }
+}
+function inEditInput(inp) {
+  if (!_inEdit) return;
+  _inEdit[inp.getAttribute('data-f')] = inp.value;
+  document.getElementById('in-edit-amt').textContent = inEditAmount();
+}
+function inEditKey(e) {
+  if (e.key === 'Enter')  { e.preventDefault(); inEditSave(); }
+  if (e.key === 'Escape') { e.preventDefault(); inEditCancel(); }
+}
+function inEditCancel() { _inEdit = null; renderIn(); }
+function inEditSave() {
+  if (!_inEdit) return;
+  var price = inEditNum(_inEdit.price), qty = inEditNum(_inEdit.qty);
+  if (!price) { alert('단가를 확인해주세요 (1 이상의 숫자)'); return; }
+  if (!qty)   { alert('수량을 확인해주세요 (1 이상의 숫자)'); return; }
+  var id = _inEdit.id, old = null, next = null;
+  var list = loadTx().map(function(t){
+    if (String(t.id) !== id) return t;
+    old = t;
+    next = Object.assign({}, t, { price: price, qty: qty, amount: price * qty });
+    return next;
+  });
+  _inEdit = null;
+  if (!old) { alert('이미 삭제된 입고 기록입니다'); renderIn(); return; }
+  if (old.price !== price || old.qty !== qty) {
+    saveTx(list);
+    if (old.price !== price) {
+      // 등록할 때와 같이 단가 추천 목록에도 반영
+      var c = loadPrices();
+      if (!c[next.code]) c[next.code] = [];
+      if (c[next.code].indexOf(price) < 0) { c[next.code].push(price); savePrices(c); }
+      var lip = loadLastInPrices();
+      if (lip[next.code] === old.price) { lip[next.code] = price; saveLastInPrices(lip); }
+    }
+    showAlert('in', next.code + ' 수정: x' + qty + '개  ₩' + fmt(price * qty), 'ok');
+  }
+  renderIn(); updateHeader(); renderVendorLedger(); updateSettleHeader();
 }
 
 // ── 판매 ──
