@@ -7493,35 +7493,75 @@ function spStrip(d) { var c = Object.assign({}, d); delete c._u; return JSON.str
 var _spSnap = null;
 function spMakeSnap() { _spSnap = {}; spData.forEach(function(d) { _spSnap[d.id] = spStrip(d); }); }
 
-// 두 목록(+삭제기록)을 합친다. 항목을 버리는 경우는 '더 최신인 삭제기록이 있을 때'뿐.
+// 번호(id)는 기기마다 겹칠 수 있다. 샘플을 가려내는 고유키 k 를 함께 본다.
+//  - 새로 등록한 샘플: 'N…' (무작위), 이름·컬러 등을 수정한 기존 샘플: 'L<번호>', 번호를 옮긴 샘플: 'C…'
+function spKey(d) { return d.k || 'L' + d.id; }
+function spSameItem(a, b) { return (a.k || b.k) ? spKey(a) === spKey(b) : spIdent(a) === spIdent(b); }
+function spContent(d) { return [spIdent(d), d.price, d.inboundDate, d.category].join('|'); }
+function spNewKey() { return 'N' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+// 삭제한 번호는 다시 쓰지 않는다
+function spNextId() {
+  return Object.keys(spReadTomb()).concat(spData.map(function(d) { return d.id; }))
+    .reduce(function(m, i) { return Math.max(m, Number(i) || 0); }, 0) + 1;
+}
+// 삭제기록: k:<고유키> 로 어떤 샘플인지 남긴다. <번호> 는 옛 화면도 알아보도록 함께 남기며,
+// n:<번호> 가 같은 시각이면 이 화면 방식의 삭제라 번호만으로 다른 샘플을 지우지 않는다.
+function spDeletedAfter(tomb, d) {
+  var u = d._u || '', k = tomb['k:' + spKey(d)], t = tomb[d.id];
+  return (!!k && k > u) || (!!t && t > u && tomb['n:' + d.id] !== t);
+}
+
+// 두 목록(+삭제기록)을 합친다. 몇 번을 다시 합쳐도 항목 수가 늘지 않아야 한다.
 function spMergeAll(aItems, aTomb, bItems, bTomb) {
   var tomb = Object.assign({}, bTomb || {});
   Object.keys(aTomb || {}).forEach(function(k) { if (!tomb[k] || aTomb[k] > tomb[k]) tomb[k] = aTomb[k]; });
   var A = {}, B = {}, ids = [], seen = {};
   (aItems || []).forEach(function(d) { A[d.id] = d; if (!seen[d.id]) { seen[d.id] = 1; ids.push(d.id); } });
   (bItems || []).forEach(function(d) { B[d.id] = d; if (!seen[d.id]) { seen[d.id] = 1; ids.push(d.id); } });
-  var maxId = ids.reduce(function(m, i) { return Math.max(m, Number(i) || 0); }, 0);
-  var out = [];
+  var maxId = ids.concat(Object.keys(tomb)).reduce(function(m, i) { return Math.max(m, Number(i) || 0); }, 0);
+  var out = [], moved = [];
   ids.forEach(function(id) {
     var a = A[id], b = B[id], pick, other = null;
     if (a && b) {
-      if (spIdent(a) !== spIdent(b)) {            // 같은 id에 서로 다른 샘플 → 둘 다 보존
-        pick = a; maxId++; out.push(Object.assign({}, b, {id: maxId}));
-      } else {
-        var ua = a._u || '', ub = b._u || '';
-        if (ua > ub) { pick = a; other = b; }
-        else if (ub > ua) { pick = b; other = a; }
-        else {                                      // 시각 정보 없음(기존 데이터) → 반납 체크가 있는 쪽 우선
-          pick = (b.returnDate && !a.returnDate) ? b : a; other = pick === a ? b : a;
-        }
+      var ua = a._u || '', ub = b._u || '';
+      if (!spSameItem(a, b)) {                    // 같은 번호의 서로 다른 샘플 → 나중 것은 번호를 옮겨 보존
+        pick = ua > ub ? a : b; moved.push(pick === a ? b : a);
+      } else if (ua > ub) { pick = a; other = b; }
+      else if (ub > ua) { pick = b; other = a; }
+      else {                                      // 시각 정보 없음(기존 데이터) → 반납 체크가 있는 쪽 우선
+        pick = (b.returnDate && !a.returnDate) ? b : a; other = pick === a ? b : a;
       }
     } else { pick = a || b; }
-    if (tomb[id] && tomb[id] > (pick._u || '')) return;  // 더 최신 삭제기록 → 삭제 유지
+    if (spDeletedAfter(tomb, pick)) return;       // 더 최신 삭제기록 → 삭제 유지
     if (other) {
       pick = Object.assign({}, pick);
-      ['memo', 'inboundDate', 'saemkyulDate'].forEach(function(f) { if (!pick[f] && other[f]) pick[f] = other[f]; });
+      ['memo', 'inboundDate', 'saemkyulDate', 'k'].forEach(function(f) { if (!pick[f] && other[f]) pick[f] = other[f]; });
     }
     out.push(pick);
+  });
+  // 고유키가 같으면 한 건만 (옛 화면이 번호를 바꿔 복사해 둔 것 포함)
+  var byKey = {};
+  out = out.filter(function(d) {
+    if (!d.k) return true;
+    var prev = byKey[d.k];
+    if (!prev) { byKey[d.k] = d; return true; }
+    if ((d._u || '') > (prev._u || '')) Object.keys(d).forEach(function(f) { if (f !== 'id') prev[f] = d[f]; });
+    return false;
+  });
+  moved.forEach(function(d) {
+    if (spDeletedAfter(tomb, d)) return;
+    var k = d.k;
+    if (!k || k.charAt(0) !== 'N') {              // 기존 데이터: 같은 내용이 이미 있으면 또 만들지 않는다
+      var covered = out.some(function(x) {
+        return spContent(x) === spContent(d) && ['returnDate', 'saemkyulDate', 'memo'].every(function(f) { return !d[f] || d[f] === x[f]; });
+      });
+      if (covered) return;
+    }
+    if (!k || k.charAt(0) === 'L') k = 'C' + d.id + '|' + spContent(d);
+    if (byKey[k] || (tomb['k:' + k] && tomb['k:' + k] > (d._u || ''))) return;
+    var copy = Object.assign({}, d, {id: ++maxId, k: k});
+    byKey[k] = copy;
+    out.push(copy);
   });
   out.sort(function(x, y) { return (Number(x.id) || 0) - (Number(y.id) || 0); });
   return {items: out, tomb: tomb};
@@ -7544,8 +7584,8 @@ function spApplyMerged(r, persist) {
   if (changed) spData = r.items;
   try {
     if (persist) {
-      localStorage.setItem(SP_KEY, JSON.stringify(spData));
       localStorage.setItem(SP_DEL_KEY, JSON.stringify(r.tomb));
+      localStorage.setItem(SP_KEY, JSON.stringify(spData));
     }
   } catch(e) {}
   spMakeSnap();
@@ -7557,7 +7597,8 @@ function spSave() {
   var now = new Date().toISOString(), tomb = spReadTomb();
   if (_spSnap) {
     Object.keys(_spSnap).forEach(function(id) {          // 삭제 감지
-      if (!spData.some(function(d) { return String(d.id) === id; })) tomb[id] = now;
+      if (spData.some(function(d) { return String(d.id) === id; })) return;
+      tomb[id] = tomb['n:' + id] = tomb['k:' + spKey(JSON.parse(_spSnap[id]))] = now;
     });
     spData.forEach(function(d) { if (_spSnap[d.id] !== spStrip(d)) d._u = now; });  // 변경 항목 시각 기록
   }
@@ -7595,7 +7636,8 @@ async function spCloudSync() {
       merged = spMergeAll(spData, spReadTomb(), d.spData || [], d.spDeleted || {});
       t.set(ref, {spData: merged.items, spDeleted: merged.tomb, spUpdated: new Date().toISOString()}, {merge: true});
     });
-    if (merged) spApplyMerged(merged, true);
+    // 저장하는 동안 이 화면에서 지우거나 고친 것이 있을 수 있으니 한 번 더 합친다
+    if (merged) spApplyMerged(spMergeAll(spData, spReadTomb(), merged.items, merged.tomb), true);
     clearTimeout(_spRetryTimer);
     spSetStatus('☁ ' + spStamp() + ' 클라우드 저장됨', 'var(--green)');
     setTimeout(function() { spSetStatus('☁ ' + spStamp() + ' 클라우드 저장됨'); }, 4000);
@@ -7618,10 +7660,15 @@ async function spBackupDaily(cloudItems, cloudTomb, localItems) {
     var col = _db.collection('achro'), base = _fbUser.uid + '_spbak_';
     var ref = col.doc(base + ymd(d)), snap = await ref.get();
     if (!snap.exists) {
-      await ref.set({at: d.toISOString(), cloud: cloudItems || [], cloudDeleted: cloudTomb || {}, local: localItems || []});
+      // 한 문서에 둘 다 담으면 1MB 제한을 넘으므로 나눠 저장한다
+      await ref.set({at: d.toISOString(), cloud: cloudItems || [], cloudDeleted: cloudTomb || {}});
+      if (JSON.stringify(localItems) !== JSON.stringify(cloudItems)) {
+        await col.doc(base + ymd(d) + '_local').set({at: d.toISOString(), local: localItems || []});
+      }
     }
     var old = new Date(d.getTime() - 15 * 86400000);
     await col.doc(base + ymd(old)).delete();             // 15일 지난 백업 정리
+    await col.doc(base + ymd(old) + '_local').delete();
   } catch(e) { console.warn('SP backup skipped', e); }
 }
 function spOnCloudLoaded(cloudItems, cloudTomb) {
@@ -8094,8 +8141,7 @@ window.spSubmit=function(){
   var qty=parseInt(document.getElementById('sp-new-qty').value)||1;
   const inboundDate=document.getElementById('sp-new-inbound').value||null;
   if(!brand||!product||!color){alert('브랜드명, 제품명, 컬러를 입력해주세요.');return;}
-  var maxId=Math.max(...spData.map(d=>d.id),0);
-  spData.push({id:maxId+1,brand,product,color,size,price,qty,returnDate:null,category:spNewCat,memo:'',inboundDate});
+  spData.push({id:spNextId(),k:spNewKey(),brand,product,color,size,price,qty,returnDate:null,category:spNewCat,memo:'',inboundDate});
   spSave();spUpdateStats();spUpdateBadges();spRenderTable();
   document.getElementById('sp-new-product').value='';
   document.getElementById('sp-new-color').value='';
@@ -8176,7 +8222,7 @@ window.spUploadExcel = function(input){
       const dataRows = rows.slice(headerRowIdx + 1);
       var newItems = [];
       let updated = 0;
-      var maxId = Math.max(...spData.map(d=>d.id), 0);
+      var maxId = spNextId() - 1;
 
       dataRows.forEach(row => {
         var brand   = String(row[idx.brand]||'').trim();
@@ -8224,7 +8270,7 @@ window.spUploadExcel = function(input){
           updated++;
         } else {
           maxId++;
-          newItems.push({id:maxId, brand, product, color, size, price, qty, returnDate, category:cat, memo});
+          newItems.push({id:maxId, k:spNewKey(), brand, product, color, size, price, qty, returnDate, category:cat, memo});
         }
       });
 
@@ -8276,6 +8322,7 @@ window.spCloseEdit = function(){
 
 window.spSaveEdit = function(){
   var item = spData.find(d=>d.id===spEditId); if(!item) return;
+  if(!item.k) item.k = 'L' + item.id; // 이름·컬러를 바꿔도 같은 샘플로 알아보게
   item.category = document.getElementById('em-cat').value.trim();
   item.brand    = document.getElementById('em-brand').value.trim();
   item.product  = document.getElementById('em-product').value.trim();
